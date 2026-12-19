@@ -1,0 +1,806 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          mkdir -p P/app/src/main/java/bg/subbubble
+          cd P
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "SubBalon"
+          include(":app")
+          EOF
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx3g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "bg.subbubble"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "bg.subbubble"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes {
+                  release { isMinifyEnabled = false }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
+              implementation("com.google.mlkit:translate:17.0.3")
+              implementation("net.java.dev.jna:jna:5.13.0@aar")
+              implementation("com.alphacephei:vosk-android:0.3.47")
+          }
+          EOF
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+              <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+
+              <application
+                  android:label="СубБалон"
+                  android:icon="@android:drawable/ic_menu_view"
+                  android:theme="@android:style/Theme.DeviceDefault.Light"
+                  android:allowBackup="false">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".BubbleService"
+                      android:exported="false"
+                      android:foregroundServiceType="specialUse">
+                      <property
+                          android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                          android:value="subtitle overlay bubble" />
+                  </service>
+
+                  <service
+                      android:name=".NotifListener"
+                      android:exported="true"
+                      android:label="СубБалон"
+                      android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.notification.NotificationListenerService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          mkdir -p $(dirname app/src/main/java/bg/subbubble/NotifListener.kt)
+          cat > app/src/main/java/bg/subbubble/NotifListener.kt <<'EOF'
+          package bg.subbubble
+
+          import android.service.notification.NotificationListenerService
+
+          /** Празна услуга: нужна е само за да получим достъп до активните медийни сесии (плейъра). */
+          class NotifListener : NotificationListenerService()
+          EOF
+          mkdir -p $(dirname app/src/main/java/bg/subbubble/Playback.kt)
+          cat > app/src/main/java/bg/subbubble/Playback.kt <<'EOF'
+          package bg.subbubble
+
+          import android.content.ComponentName
+          import android.content.Context
+          import android.media.MediaMetadata
+          import android.media.session.MediaSessionManager
+          import android.media.session.PlaybackState
+          import android.os.SystemClock
+          import kotlin.math.abs
+
+          object Playback {
+              private fun norm(s: String) =
+                  s.substringBeforeLast('.').lowercase().replace(Regex("[^\\p{L}\\p{N}]+"), " ").trim()
+
+              fun selected(ctx: Context): VideoItem? {
+                  val id = ctx.getSharedPreferences("p", Context.MODE_PRIVATE).getLong("sel", -1L)
+                  return Media.list(ctx).firstOrNull { it.id == id }
+              }
+
+              /** Кой филм върви в момента и на коя милисекунда (от медийната сесия на плейъра). */
+              fun current(ctx: Context): Pair<VideoItem, Long>? {
+                  val msm = ctx.getSystemService(Context.MEDIA_SESSION_SERVICE) as MediaSessionManager
+                  val sessions = try {
+                      msm.getActiveSessions(ComponentName(ctx, NotifListener::class.java))
+                  } catch (e: SecurityException) {
+                      return null
+                  }
+                  val vids = Media.list(ctx)
+                  if (vids.isEmpty()) return null
+                  for (c in sessions) {
+                      val st = c.playbackState ?: continue
+                      if (st.state != PlaybackState.STATE_PLAYING && st.state != PlaybackState.STATE_PAUSED) continue
+                      val md = c.metadata
+                      val title = norm(
+                          md?.getString(MediaMetadata.METADATA_KEY_TITLE)
+                              ?: md?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE) ?: ""
+                      )
+                      val dur = md?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: 0L
+                      val v = vids.firstOrNull {
+                          title.isNotEmpty() && (norm(it.name) == title || norm(it.name).contains(title))
+                      } ?: vids.firstOrNull { dur > 0 && abs(it.durMs - dur) < 2000 }
+                      ?: (if (dur == 0L || dur > 60_000) selected(ctx) else null)
+                      if (v == null) continue
+                      var p = st.position
+                      if (st.state == PlaybackState.STATE_PLAYING) {
+                          p += ((SystemClock.elapsedRealtime() - st.lastPositionUpdateTime) * st.playbackSpeed).toLong()
+                      }
+                      return v to p
+                  }
+                  return null
+              }
+          }
+          EOF
+          mkdir -p $(dirname app/src/main/java/bg/subbubble/Engine.kt)
+          cat > app/src/main/java/bg/subbubble/Engine.kt <<'EOF'
+          package bg.subbubble
+
+          import android.content.ContentUris
+          import android.content.Context
+          import android.media.MediaCodec
+          import android.media.MediaExtractor
+          import android.media.MediaFormat
+          import android.net.Uri
+          import android.provider.MediaStore
+          import com.google.mlkit.common.model.DownloadConditions
+          import com.google.mlkit.nl.translate.Translation
+          import com.google.mlkit.nl.translate.Translator
+          import com.google.mlkit.nl.translate.TranslatorOptions
+          import kotlinx.coroutines.*
+          import kotlinx.coroutines.tasks.await
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import org.vosk.Model
+          import org.vosk.Recognizer
+          import java.io.File
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.nio.ByteOrder
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.CopyOnWriteArrayList
+          import java.util.zip.ZipInputStream
+
+          data class Cue(val s: Double, val e: Double, val text: String)
+          data class VideoItem(val id: Long, val name: String, val uri: Uri, val durMs: Long)
+
+          object Langs {
+              /** код -> (име, vosk модел). Целевият език винаги е български (bg). */
+              val vosk: Map<String, Pair<String, String>> = linkedMapOf(
+                  "en" to ("Английски" to "vosk-model-small-en-us-0.15"),
+                  "tr" to ("Турски" to "vosk-model-small-tr-0.3"),
+                  "es" to ("Испански" to "vosk-model-small-es-0.42"),
+                  "de" to ("Немски" to "vosk-model-small-de-0.15"),
+                  "fr" to ("Френски" to "vosk-model-small-fr-0.22"),
+                  "ru" to ("Руски" to "vosk-model-small-ru-0.22"),
+                  "it" to ("Италиански" to "vosk-model-small-it-0.22"),
+                  "pt" to ("Португалски" to "vosk-model-small-pt-0.3"),
+                  "nl" to ("Нидерландски" to "vosk-model-small-nl-0.22"),
+                  "pl" to ("Полски" to "vosk-model-small-pl-0.22"),
+                  "ja" to ("Японски" to "vosk-model-small-ja-0.22"),
+                  "zh" to ("Китайски" to "vosk-model-small-cn-0.22"),
+                  "ko" to ("Корейски" to "vosk-model-small-ko-0.22"),
+                  "hi" to ("Хинди" to "vosk-model-small-hi-0.22")
+              )
+          }
+
+          object Store {
+              val cues = ConcurrentHashMap<Long, CopyOnWriteArrayList<Cue>>()
+              val jobs = ConcurrentHashMap<Long, Job>()
+              val progress = ConcurrentHashMap<Long, Int>()
+              @Volatile var error: String? = null
+          }
+
+          object Media {
+              private var cache: List<VideoItem> = emptyList()
+              private var ts = 0L
+
+              fun list(ctx: Context): List<VideoItem> {
+                  if (cache.isEmpty() || System.currentTimeMillis() - ts > 10_000) {
+                      cache = try { query(ctx) } catch (e: Exception) { emptyList() }
+                      ts = System.currentTimeMillis()
+                  }
+                  return cache
+              }
+
+              private fun query(ctx: Context): List<VideoItem> {
+                  val out = ArrayList<VideoItem>()
+                  val base = MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                  val proj = arrayOf(
+                      MediaStore.Video.Media._ID,
+                      MediaStore.Video.Media.DISPLAY_NAME,
+                      MediaStore.Video.Media.DURATION
+                  )
+                  ctx.contentResolver.query(base, proj, null, null, "${MediaStore.Video.Media.DATE_ADDED} DESC")?.use { c ->
+                      while (c.moveToNext()) {
+                          val id = c.getLong(0)
+                          out.add(VideoItem(id, c.getString(1) ?: "", ContentUris.withAppendedId(base, id), c.getLong(2)))
+                      }
+                  }
+                  return out
+              }
+          }
+
+          object Engine {
+              val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+              fun srcLang(ctx: Context): String =
+                  ctx.getSharedPreferences("p", Context.MODE_PRIVATE).getString("src", "en") ?: "en"
+
+              fun start(ctx: Context, v: VideoItem, src: String) {
+                  if (Store.jobs[v.id]?.isActive == true) return
+                  val app = ctx.applicationContext
+                  Store.error = null
+                  Store.jobs[v.id] = scope.launch {
+                      try {
+                          val list = Store.cues.getOrPut(v.id) { CopyOnWriteArrayList() }
+                          process(app, v, src, list)
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: Throwable) {
+                          Store.error = e.message ?: e.javaClass.simpleName
+                      }
+                  }
+              }
+
+              suspend fun ensureVosk(ctx: Context, code: String, onP: (Int) -> Unit = {}): File = withContext(Dispatchers.IO) {
+                  val name = Langs.vosk.getValue(code).second
+                  val root = File(ctx.filesDir, "models")
+                  val dir = File(root, name)
+                  if (File(dir, "am").exists()) return@withContext dir
+                  root.mkdirs()
+                  val zip = File(ctx.cacheDir, "$name.zip")
+                  val conn = URL("https://alphacephei.com/vosk/models/$name.zip").openConnection() as HttpURLConnection
+                  conn.connectTimeout = 20000
+                  conn.readTimeout = 30000
+                  val total = conn.contentLengthLong
+                  conn.inputStream.use { i ->
+                      zip.outputStream().use { o ->
+                          val b = ByteArray(65536)
+                          var read = 0L
+                          while (true) {
+                              val n = i.read(b)
+                              if (n < 0) break
+                              o.write(b, 0, n)
+                              read += n
+                              if (total > 0) onP((read * 100 / total).toInt())
+                          }
+                      }
+                  }
+                  val rootPath = root.canonicalPath
+                  ZipInputStream(zip.inputStream().buffered()).use { z ->
+                      var e = z.nextEntry
+                      while (e != null) {
+                          val f = File(root, e.name)
+                          if (!f.canonicalPath.startsWith(rootPath)) throw SecurityException("bad zip")
+                          if (e.isDirectory) f.mkdirs() else {
+                              f.parentFile?.mkdirs()
+                              f.outputStream().use { z.copyTo(it) }
+                          }
+                          e = z.nextEntry
+                      }
+                  }
+                  zip.delete()
+                  dir
+              }
+
+              suspend fun translator(src: String): Translator {
+                  val t = Translation.getClient(
+                      TranslatorOptions.Builder().setSourceLanguage(src).setTargetLanguage("bg").build()
+                  )
+                  t.downloadModelIfNeeded(DownloadConditions.Builder().build()).await()
+                  return t
+              }
+
+              private fun load(f: File): List<Cue> {
+                  val a = JSONArray(f.readText())
+                  return (0 until a.length()).map {
+                      val o = a.getJSONObject(it)
+                      Cue(o.getDouble("s"), o.getDouble("e"), o.getString("t"))
+                  }
+              }
+
+              private fun save(f: File, list: List<Cue>) {
+                  f.parentFile?.mkdirs()
+                  val a = JSONArray()
+                  list.forEach { a.put(JSONObject().put("s", it.s).put("e", it.e).put("t", it.text)) }
+                  f.writeText(a.toString())
+              }
+
+              /** Чете аудиото директно от видео файла (без да се пуска звук), разпознава офлайн и превежда на български. */
+              suspend fun process(ctx: Context, v: VideoItem, src: String, out: MutableList<Cue>) =
+                  withContext(Dispatchers.Default) {
+                      val cache = File(ctx.filesDir, "subs/${v.id}_$src.json")
+                      if (cache.exists()) {
+                          out.clear(); out.addAll(load(cache)); Store.progress[v.id] = 100
+                          return@withContext
+                      }
+                      out.clear()
+                      Store.progress[v.id] = 0
+
+                      val modelDir = ensureVosk(ctx, src)
+                      val model = Model(modelDir.absolutePath)
+                      val rec = Recognizer(model, 16000f)
+                      rec.setWords(true)
+                      val tr: Translator? = if (src == "bg") null else translator(src)
+                      val ex = MediaExtractor()
+                      var codec: MediaCodec? = null
+
+                      suspend fun emit(start: Double, end: Double, text: String) {
+                          val t = try { tr?.translate(text)?.await() ?: text } catch (e: Exception) { text }
+                          out.add(Cue(start, end, t))
+                      }
+
+                      suspend fun handle(json: String) {
+                          val arr = JSONObject(json).optJSONArray("result") ?: return
+                          if (arr.length() == 0) return
+                          var start = arr.getJSONObject(0).getDouble("start")
+                          var last = start
+                          var cnt = 0
+                          val sb = StringBuilder()
+                          for (i in 0 until arr.length()) {
+                              val w = arr.getJSONObject(i)
+                              if (cnt == 0) start = w.getDouble("start")
+                              sb.append(w.getString("word")).append(' ')
+                              last = w.getDouble("end")
+                              cnt++
+                              if (cnt >= 10 || last - start > 5.0) {
+                                  emit(start, last + 0.4, sb.toString().trim())
+                                  sb.clear(); cnt = 0
+                              }
+                          }
+                          if (cnt > 0) emit(start, last + 0.4, sb.toString().trim())
+                      }
+
+                      try {
+                          ex.setDataSource(ctx, v.uri, null)
+                          var ti = -1
+                          var fmt: MediaFormat? = null
+                          for (i in 0 until ex.trackCount) {
+                              val f = ex.getTrackFormat(i)
+                              if ((f.getString(MediaFormat.KEY_MIME) ?: "").startsWith("audio/")) { ti = i; fmt = f; break }
+                          }
+                          if (ti < 0 || fmt == null) throw IllegalStateException("Във файла няма аудио")
+                          ex.selectTrack(ti)
+                          val c = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+                          codec = c
+                          c.configure(fmt, null, null, 0)
+                          c.start()
+                          var sr = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                          var ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                          val durUs = if (fmt.containsKey(MediaFormat.KEY_DURATION)) fmt.getLong(MediaFormat.KEY_DURATION)
+                          else v.durMs * 1000
+                          val info = MediaCodec.BufferInfo()
+                          var inDone = false
+                          var outDone = false
+                          var acc = 0.0
+
+                          while (!outDone) {
+                              ensureActive()
+                              if (!inDone) {
+                                  val i = c.dequeueInputBuffer(5000)
+                                  if (i >= 0) {
+                                      val ib = c.getInputBuffer(i)!!
+                                      val n = ex.readSampleData(ib, 0)
+                                      if (n < 0) {
+                                          c.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                          inDone = true
+                                      } else {
+                                          c.queueInputBuffer(i, 0, n, ex.sampleTime, 0)
+                                          ex.advance()
+                                      }
+                                  }
+                              }
+                              val o = c.dequeueOutputBuffer(info, 5000)
+                              if (o >= 0) {
+                                  if (info.size > 0) {
+                                      val ob = c.getOutputBuffer(o)!!
+                                      ob.order(ByteOrder.LITTLE_ENDIAN)
+                                      ob.position(info.offset)
+                                      ob.limit(info.offset + info.size)
+                                      val sbuf = ob.asShortBuffer()
+                                      val pcm = ShortArray(sbuf.remaining())
+                                      sbuf.get(pcm)
+                                      val frames = pcm.size / ch
+                                      val step = sr / 16000.0
+                                      val mono = ShortArray((frames / step).toInt() + 2)
+                                      var n = 0
+                                      while (acc < frames) {
+                                          val idx = acc.toInt()
+                                          var sum = 0
+                                          for (k in 0 until ch) sum += pcm[idx * ch + k]
+                                          mono[n++] = (sum / ch).toShort()
+                                          acc += step
+                                      }
+                                      acc -= frames
+                                      if (rec.acceptWaveForm(mono, n)) handle(rec.result)
+                                      Store.progress[v.id] =
+                                          (info.presentationTimeUs * 100 / maxOf(durUs, 1L)).toInt().coerceIn(0, 99)
+                                  }
+                                  c.releaseOutputBuffer(o, false)
+                                  if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
+                              } else if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                  val nf = c.outputFormat
+                                  sr = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                                  ch = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                              }
+                          }
+                          handle(rec.finalResult)
+                          save(cache, out)
+                          Store.progress[v.id] = 100
+                      } finally {
+                          try { codec?.stop() } catch (_: Exception) {}
+                          try { codec?.release() } catch (_: Exception) {}
+                          try { ex.release() } catch (_: Exception) {}
+                          try { rec.close() } catch (_: Exception) {}
+                          try { model.close() } catch (_: Exception) {}
+                          try { tr?.close() } catch (_: Exception) {}
+                      }
+                  }
+          }
+          EOF
+          mkdir -p $(dirname app/src/main/java/bg/subbubble/BubbleService.kt)
+          cat > app/src/main/java/bg/subbubble/BubbleService.kt <<'EOF'
+          package bg.subbubble
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.SystemClock
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.TextView
+          import kotlinx.coroutines.*
+          import kotlin.math.abs
+
+          class BubbleService : Service() {
+              private lateinit var wm: WindowManager
+              private lateinit var bubble: TextView
+              private lateinit var sub: TextView
+              private lateinit var bp: WindowManager.LayoutParams
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+              private var active = false
+              private var manualStart = 0L
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onCreate() {
+                  super.onCreate()
+                  startFg()
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  buildViews()
+                  scope.launch {
+                      while (isActive) {
+                          try { tick() } catch (_: Exception) {}
+                          delay(250)
+                      }
+                  }
+              }
+
+              override fun onDestroy() {
+                  scope.cancel()
+                  try { wm.removeView(bubble) } catch (_: Exception) {}
+                  try { wm.removeView(sub) } catch (_: Exception) {}
+                  super.onDestroy()
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun startFg() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("sub", "СубБалон", NotificationManager.IMPORTANCE_LOW))
+                  val n: Notification = Notification.Builder(this, "sub")
+                      .setContentTitle("СубБалон работи")
+                      .setContentText("Докосни балончето за субтитри")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+                  else startForeground(1, n)
+              }
+
+              private fun paintBubble() {
+                  val g = GradientDrawable()
+                  g.shape = GradientDrawable.OVAL
+                  g.setColor(if (active) Color.parseColor("#2E7D32") else Color.parseColor("#B0000000".let { "#555555" }))
+                  bubble.background = g
+                  bubble.text = if (active) "СУБ\nON" else "СУБ"
+              }
+
+              private fun buildViews() {
+                  val type = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+
+                  bubble = TextView(this).apply {
+                      setTextColor(Color.WHITE); textSize = 11f; gravity = Gravity.CENTER
+                  }
+                  bp = WindowManager.LayoutParams(
+                      dp(56), dp(56), type,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(8); y = dp(200) }
+                  paintBubble()
+                  bubble.setOnTouchListener(object : View.OnTouchListener {
+                      var sx = 0; var sy = 0; var tx = 0f; var ty = 0f; var t0 = 0L; var moved = false
+                      override fun onTouch(v: View, e: MotionEvent): Boolean {
+                          when (e.action) {
+                              MotionEvent.ACTION_DOWN -> { sx = bp.x; sy = bp.y; tx = e.rawX; ty = e.rawY; t0 = e.eventTime; moved = false }
+                              MotionEvent.ACTION_MOVE -> {
+                                  val dx = (e.rawX - tx).toInt(); val dy = (e.rawY - ty).toInt()
+                                  if (abs(dx) > 12 || abs(dy) > 12) moved = true
+                                  if (moved) { bp.x = sx + dx; bp.y = sy + dy; wm.updateViewLayout(bubble, bp) }
+                              }
+                              MotionEvent.ACTION_UP -> if (!moved) {
+                                  if (e.eventTime - t0 > 600) toggleManual() else toggle()
+                              }
+                          }
+                          return true
+                      }
+                  })
+                  wm.addView(bubble, bp)
+
+                  sub = TextView(this).apply {
+                      setTextColor(Color.WHITE); textSize = 18f; gravity = Gravity.CENTER
+                      setShadowLayer(4f, 0f, 0f, Color.BLACK)
+                      setBackgroundColor(Color.parseColor("#99000000"))
+                      setPadding(dp(12), dp(6), dp(12), dp(6))
+                      visibility = View.GONE
+                  }
+                  val sp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.WRAP_CONTENT, type,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                          WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  ).apply { gravity = Gravity.BOTTOM; y = dp(90) }
+                  wm.addView(sub, sp)
+              }
+
+              private fun toggle() {
+                  active = !active
+                  paintBubble()
+                  if (!active) sub.visibility = View.GONE
+              }
+
+              /** Дълго натискане: ръчен часовник, ако плейърът не показва позиция (старт = когато филмът почне). */
+              private fun toggleManual() {
+                  manualStart = if (manualStart == 0L) SystemClock.elapsedRealtime() else 0L
+                  active = true
+                  paintBubble()
+              }
+
+              private fun show(t: String?) {
+                  if (t.isNullOrEmpty()) { sub.visibility = View.GONE; return }
+                  sub.text = t
+                  sub.visibility = View.VISIBLE
+              }
+
+              private fun tick() {
+                  if (!active) return
+                  var cur = Playback.current(this)
+                  if (cur == null && manualStart != 0L) {
+                      val v = Playback.selected(this)
+                      if (v != null) cur = v to (SystemClock.elapsedRealtime() - manualStart)
+                  }
+                  if (cur == null) {
+                      show("Не виждам плейъра. Избери филм в приложението и задръж балончето при старт.")
+                      return
+                  }
+                  val (v, posMs) = cur
+                  val list = Store.cues.getOrPut(v.id) { java.util.concurrent.CopyOnWriteArrayList() }
+                  if (list.isEmpty() && Store.jobs[v.id]?.isActive != true) Engine.start(this, v, Engine.srcLang(this))
+                  val t = posMs / 1000.0
+                  val cue = list.firstOrNull { t >= it.s - 0.1 && t <= it.e }
+                  when {
+                      cue != null -> show(cue.text)
+                      Store.error != null -> show("Грешка: " + Store.error)
+                      Store.jobs[v.id]?.isActive == true && (list.lastOrNull()?.e ?: 0.0) < t ->
+                          show("⏳ Подготвям субтитрите… ${Store.progress[v.id] ?: 0}%")
+                      else -> show(null)
+                  }
+              }
+          }
+          EOF
+          mkdir -p $(dirname app/src/main/java/bg/subbubble/MainActivity.kt)
+          cat > app/src/main/java/bg/subbubble/MainActivity.kt <<'EOF'
+          package bg.subbubble
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.provider.Settings
+          import android.view.View
+          import android.widget.*
+          import kotlinx.coroutines.launch
+
+          class MainActivity : Activity() {
+              private lateinit var status: TextView
+              private val ui = Handler(Looper.getMainLooper())
+              private val prefs by lazy { getSharedPreferences("p", Context.MODE_PRIVATE) }
+              private var busy: String? = null
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun btn(text: String, onClick: () -> Unit) = Button(this).apply {
+                  this.text = text; isAllCaps = false; setOnClickListener { onClick() }
+              }
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(16), dp(16), dp(16)) }
+                  root.addView(TextView(this).apply { text = "СубБалон"; textSize = 26f })
+                  root.addView(TextView(this).apply {
+                      text = "Автоматични субтитри на български за филмите от галерията. Всичко работи офлайн след първото изтегляне на езиковите пакети."
+                  })
+
+                  root.addView(btn("1. Разреши показване върху други приложения") {
+                      startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                  })
+                  root.addView(btn("2. Разреши достъп до известия (за следене на плейъра)") {
+                      startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                  })
+                  root.addView(btn("3. Разреши достъп до видеата") {
+                      val p = if (Build.VERSION.SDK_INT >= 33)
+                          arrayOf(Manifest.permission.READ_MEDIA_VIDEO, Manifest.permission.POST_NOTIFICATIONS)
+                      else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                      requestPermissions(p, 1)
+                  })
+
+                  root.addView(TextView(this).apply { text = "\nЕзик на говора във филмите (превежда се на български):" })
+                  val codes = Langs.vosk.keys.toList()
+                  val spin = Spinner(this)
+                  spin.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, codes.map { Langs.vosk[it]!!.first })
+                  spin.setSelection(codes.indexOf(prefs.getString("src", "en")).coerceAtLeast(0))
+                  spin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                      override fun onItemSelected(p: AdapterView<*>?, v: View?, i: Int, id: Long) {
+                          prefs.edit().putString("src", codes[i]).apply()
+                      }
+                      override fun onNothingSelected(p: AdapterView<*>?) {}
+                  }
+                  root.addView(spin)
+
+                  root.addView(btn("4. Изтегли езиковите пакети за избрания език + български") { downloadPacks() })
+                  root.addView(btn("Избери филм (подготвя субтитрите му веднага)") { pickVideo() })
+                  root.addView(btn("5. Стартирай балончето") {
+                      if (!Settings.canDrawOverlays(this)) {
+                          status.text = "Първо разреши стъпка 1."
+                      } else {
+                          startForegroundService(Intent(this, BubbleService::class.java))
+                          moveTaskToBack(true)
+                      }
+                  })
+                  root.addView(btn("Спри балончето") { stopService(Intent(this, BubbleService::class.java)) })
+
+                  status = TextView(this).apply { setPadding(0, dp(16), 0, 0) }
+                  root.addView(status)
+                  setContentView(ScrollView(this).apply { addView(root) })
+                  tickStatus()
+              }
+
+              private fun tickStatus() {
+                  val sel = Playback.selected(this)
+                  val sb = StringBuilder()
+                  busy?.let { sb.append(it).append('\n') }
+                  sb.append("Overlay: ").append(if (Settings.canDrawOverlays(this)) "✔" else "✘").append('\n')
+                  val enabled = Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: ""
+                  sb.append("Достъп до плейъра: ").append(if (enabled.contains(packageName)) "✔" else "✘").append('\n')
+                  if (sel != null) sb.append("Избран филм: ").append(sel.name)
+                      .append(" — ").append(Store.progress[sel.id] ?: 0).append("%\n")
+                  Store.error?.let { sb.append("Грешка: ").append(it) }
+                  status.text = sb.toString()
+                  ui.postDelayed({ tickStatus() }, 1000)
+              }
+
+              private fun downloadPacks() {
+                  val src = Engine.srcLang(this)
+                  busy = "Изтегляне…"
+                  Engine.scope.launch {
+                      try {
+                          Engine.ensureVosk(applicationContext, src) { p -> busy = "Модел за разпознаване: $p%" }
+                          busy = "Изтегляне на пакетите за превод…"
+                          Engine.translator(src).close()
+                          busy = "✔ Езиковите пакети са готови."
+                      } catch (e: Throwable) {
+                          busy = "Грешка при изтегляне: ${e.message}"
+                      }
+                  }
+              }
+
+              private fun pickVideo() {
+                  val vids = Media.list(this).take(80)
+                  if (vids.isEmpty()) { status.text = "Няма видеа или няма разрешение (стъпка 3)."; return }
+                  AlertDialog.Builder(this).setTitle("Избери филм")
+                      .setItems(vids.map { it.name }.toTypedArray()) { _, i ->
+                          prefs.edit().putLong("sel", vids[i].id).apply()
+                          Engine.start(this, vids[i], Engine.srcLang(this))
+                      }.show()
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+
+      - run: gradle assembleDebug --no-daemon
+        working-directory: P
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SubBalon-APK
+          path: P/app/build/outputs/apk/debug/app-debug.apk
